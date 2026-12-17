@@ -6,7 +6,7 @@ import SproutCore
 /// servers or plugins, which would also slow every answer down. Requests run in a read-only sandbox without shell
 /// commands, with live web search, through `codex app-server`, which streams the answer as it is written.
 enum Codex {
-    /// Codex's home folder for Sprout, hidden in Library.folder so it doesn't show up as a subject.
+    /// Codex's home folder for Sprout, hidden in Library.folder so it is never taken for a subject folder of Sprout 1.3.
     private static let home = URL.applicationSupportDirectory.appending(path: "Sprout/.codex", directoryHint: .isDirectory)
     private static var variables: [String: String] {
         try? FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)

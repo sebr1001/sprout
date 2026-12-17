@@ -33,7 +33,7 @@ final class AppModel {
     /// The chat on screen. Without one, the screen shows the empty New Chat page of `newChatSubject`.
     var selection: Chat? {
         didSet {
-            UserDefaults.standard.set(selection.map(Self.path), forKey: "selectedChat")
+            Self.set(selection?.id.uuidString, "selectedChat")
             // Leaving a chat, the New Chat page stays in its subject.
             if selection != nil { draftSubject = nil } else if draftSubject == nil { draftSubject = oldValue?.subject }
         }
@@ -59,37 +59,51 @@ final class AppModel {
 
     /// The language of subjects that don't have their own. German whenever the Mac lists German at all: an English
     /// system often still means German conversations.
-    var language = Language(rawValue: UserDefaults.standard.string(forKey: "language") ?? "")
+    var language = Language(rawValue: setting("language") ?? "")
         ?? (Locale.preferredLanguages.contains { $0.hasPrefix("de") } ? .german : .english) {
         didSet {
-            UserDefaults.standard.set(language.rawValue, forKey: "language")
+            Self.set(language.rawValue, "language")
             if listening, let chat = recording, chat.subject.language == nil { Task { await stop(); await start(in: chat) } }
         }
     }
 
     /// Keeps the Mac from going to sleep while Sprout listens, so a lesson without typing has no gap. The display
     /// may still turn off; closing the lid still puts the Mac to sleep.
-    var keepsAwake = UserDefaults.standard.object(forKey: "keepsAwake") as? Bool ?? true {
+    var keepsAwake = setting("keepsAwake") != "0" {
         didSet {
-            UserDefaults.standard.set(keepsAwake, forKey: "keepsAwake")
+            Self.set(keepsAwake ? "1" : "0", "keepsAwake")
             updateAwake()
         }
     }
 
-    var quickAnswerKey = QuickAnswerKey(rawValue: UserDefaults.standard.string(forKey: "quickAnswerShortcut") ?? "") ?? .space {
-        didSet { UserDefaults.standard.set(quickAnswerKey.rawValue, forKey: "quickAnswerShortcut") }
+    var quickAnswerKey = QuickAnswerKey(rawValue: setting("quickAnswerShortcut") ?? "") ?? .space {
+        didSet { Self.set(quickAnswerKey.rawValue, "quickAnswerShortcut") }
+    }
+
+    /// Installs new versions at launch instead of only offering their download.
+    var updatesAutomatically = setting(UpdateCheck.automaticKey) != "0" {
+        didSet { Self.set(updatesAutomatically ? "1" : "0", UpdateCheck.automaticKey) }
+    }
+
+    var subjectSort = SubjectSort(rawValue: setting("subjectSort") ?? "") ?? .manual {
+        didSet { Self.set(subjectSort.rawValue, "subjectSort") }
+    }
+
+    /// The transcript panel next to the chat.
+    var showsTranscript = setting("showsTranscript") == "1" {
+        didSet { Self.set(showsTranscript ? "1" : "0", "showsTranscript") }
     }
 
     /// Who answers: Claude, ChatGPT or Gemini.
-    var provider = Provider(rawValue: UserDefaults.standard.string(forKey: "provider") ?? "") ?? .claude {
+    var provider = Provider(rawValue: setting("provider") ?? "") ?? .claude {
         didSet {
             guard provider != oldValue else { return }
-            UserDefaults.standard.set(provider.rawValue, forKey: "provider")
+            Self.set(provider.rawValue, "provider")
             account = nil
             installed = true
             connectionProblem = nil
             models = provider == .claude ? Claude.choices : []
-            modelID = UserDefaults.standard.string(forKey: provider.modelKey) ?? ""
+            modelID = Self.setting(provider.modelKey) ?? ""
             Task { await refreshAccount() }
         }
     }
@@ -100,7 +114,7 @@ final class AppModel {
 
     /// The chosen model, an id from `models`. Empty until there is one.
     var modelID = "" {
-        didSet { if !modelID.isEmpty { UserDefaults.standard.set(modelID, forKey: provider.modelKey) } }
+        didSet { if !modelID.isEmpty { Self.set(modelID, provider.modelKey) } }
     }
 
     /// The model asked; nil while the provider's list is unknown, so its tool picks.
@@ -113,8 +127,8 @@ final class AppModel {
         Claude.Effort.allCases.filter { chosenModel?.efforts.contains($0.rawValue) == true }
     }
 
-    var effort = Claude.Effort(rawValue: UserDefaults.standard.string(forKey: "effort") ?? "") ?? .medium {
-        didSet { UserDefaults.standard.set(effort.rawValue, forKey: "effort") }
+    var effort = Claude.Effort(rawValue: setting("effort") ?? "") ?? .medium {
+        didSet { Self.set(effort.rawValue, "effort") }
     }
 
     private let listener = Listener()
@@ -123,23 +137,25 @@ final class AppModel {
 
     init() {
         models = provider == .claude ? Claude.choices : []
-        modelID = UserDefaults.standard.string(forKey: provider.modelKey) ?? ""
-        let unreadable = library.load()
-        if !unreadable.isEmpty {
-            status = "Couldn't read these chats, so they are left as they are: \(unreadable.joined(separator: ", "))."
+        modelID = Self.setting(provider.modelKey) ?? ""
+        do {
+            try library.load()
+        } catch {
+            status = "Couldn't read the chats: \(error.localizedDescription)"
         }
-        let defaults = UserDefaults.standard
         // A first subject, so the microphone button works right away.
-        if library.subjects.isEmpty, !defaults.bool(forKey: "madeFirstSubject") {
+        if library.subjects.isEmpty, Self.setting("madeFirstSubject") != "1" {
             _ = try? library.newSubject(named: "General")
-            defaults.set(true, forKey: "madeFirstSubject")
+            Self.set("1", "madeFirstSubject")
         }
-        let path = defaults.string(forKey: "selectedChat")
-        selection = library.subjects.lazy.flatMap(\.chats).first { Self.path($0) == path }
+        selection = library.chat(withID: Self.setting("selectedChat").flatMap(UUID.init(uuidString:)))
         listener.onStatus = { [weak self] text in self?.status = text }
     }
 
-    private static func path(_ chat: Chat) -> String { "\(chat.subject.name)/\(chat.folderName)" }
+    private nonisolated static func setting(_ key: String) -> String? { Library.database.setting(key) }
+
+    /// Settings are worth less than a hiccup: a value that can't be saved is just not kept.
+    private static func set(_ value: String?, _ key: String) { try? Library.database.set(value, for: key) }
 
     // MARK: Subjects and chats
 
@@ -190,8 +206,6 @@ final class AppModel {
                 try library.newSubject(named: typed)
             case .subject(let subject):
                 try library.rename(subject, to: typed)
-                // The chat on screen is remembered by its folder, which moved.
-                if selection?.subject === subject { selection = selection }
             case .chat(let chat):
                 let title = typed.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !title.isEmpty else { return }
@@ -210,11 +224,7 @@ final class AppModel {
     func setLanguage(_ new: Language?, for subject: Subject) {
         let before = language(for: subject)
         subject.record.language = new?.rawValue
-        do {
-            try library.save(subject)
-        } catch {
-            status = "Couldn't save the settings of “\(subject.name)”: \(error.localizedDescription)"
-        }
+        save(subject)
         if listening, let chat = recording, chat.subject === subject, language(for: subject) != before {
             Task { await stop(); await start(in: chat) }
         }
@@ -225,7 +235,7 @@ final class AppModel {
         save(chat)
     }
 
-    /// Moves the chat to the Trash.
+    /// Moves the chat to the Trash, as a folder.
     func delete(_ chat: Chat) async {
         if chat === recording { await stop() }
         chat.task?.cancel()
@@ -237,7 +247,7 @@ final class AppModel {
         }
     }
 
-    /// Moves the subject with all its chats to the Trash.
+    /// Moves the subject with all its chats to the Trash, as folders.
     func delete(_ subject: Subject) async {
         if recording?.subject === subject { await stop() }
         subject.chats.forEach { $0.task?.cancel() }
@@ -252,6 +262,14 @@ final class AppModel {
 
     func showInFinder(_ url: URL) {
         NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    func save(_ subject: Subject) {
+        do {
+            try library.save(subject)
+        } catch {
+            status = "Couldn't save the settings of “\(subject.name)”: \(error.localizedDescription)"
+        }
     }
 
     private func save(_ chat: Chat) {

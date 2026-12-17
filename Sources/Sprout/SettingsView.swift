@@ -3,7 +3,6 @@ import SwiftUI
 /// Settings (⌘,): the language people speak, the Quick Answer key, who answers and how, and where the chats are.
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
-    @AppStorage(UpdateCheck.automaticKey) private var updatesAutomatically = true
 
     var body: some View {
         @Bindable var model = model
@@ -65,16 +64,16 @@ struct SettingsView: View {
             } header: {
                 Text("Chats")
             } footer: {
-                Text("One folder per subject, and in it one per chat: the questions and answers, what was heard as text, and the attached files. No audio is kept.")
+                Text("Sprout.sqlite holds the subjects, chats, questions and answers, what was heard as text, and these settings. Attached files are in Attachments, one folder per chat. No audio is kept.")
                     .foregroundStyle(.secondary)
             }
 
             Section {
-                Toggle("Update automatically", isOn: $updatesAutomatically)
+                Toggle("Update automatically", isOn: $model.updatesAutomatically)
             } header: {
                 Text("Updates")
             } footer: {
-                Text(updatesAutomatically
+                Text(model.updatesAutomatically
                      ? "When Sprout starts, it looks for a newer version on GitHub, installs it and asks whether to restart."
                      : "When Sprout starts, it looks for a newer version on GitHub and offers to download it.")
                     .foregroundStyle(.secondary)

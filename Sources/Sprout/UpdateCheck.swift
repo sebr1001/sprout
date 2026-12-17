@@ -22,7 +22,7 @@ enum UpdateCheck {
         let version = release.tag_name.hasPrefix("v") ? String(release.tag_name.dropFirst()) : release.tag_name
         let dmg = release.assets.first { $0.name.hasSuffix(".dmg") }?.browser_download_url
 
-        if UserDefaults.standard.object(forKey: automaticKey) as? Bool ?? true, let dmg,
+        if Library.database.setting(automaticKey) != "0", let dmg,
            await install(dmg, version: version) {
             let alert = NSAlert()
             alert.messageText = "Sprout \(version) is installed"

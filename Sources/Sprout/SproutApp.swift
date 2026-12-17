@@ -7,7 +7,6 @@ struct SproutApp: App {
     @State private var model: AppModel
 
     init() {
-        Library.moveOldData()
         _model = State(initialValue: AppModel())
     }
 

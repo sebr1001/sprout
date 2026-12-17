@@ -14,10 +14,10 @@ struct ChatScreen: View {
     @State private var files: [URL] = []
     @State private var importing = false
     @State private var dropping = false
-    @AppStorage("showsTranscript") private var showsTranscript = false
     @FocusState private var typing: Bool
 
     var body: some View {
+        @Bindable var model = model
         page
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(Palette.background)
@@ -45,15 +45,15 @@ struct ChatScreen: View {
                     .menuIndicator(.hidden)
                     .disabled(model.selection == nil)
                     .help("Lesson summary, rename, archive or delete this chat")
-                    Button { showsTranscript.toggle() } label: {
+                    Button { model.showsTranscript.toggle() } label: {
                         Label("Transcript", systemImage: "text.quote")
                     }
-                    .help(showsTranscript ? "Hide the transcript" : "Show what was heard in this chat")
+                    .help(model.showsTranscript ? "Hide the transcript" : "Show what was heard in this chat")
                     SettingsLink { Label("Settings", systemImage: "gearshape") }
                         .help("Settings: language, account, model and thinking (⌘,)")
                 }
             }
-            .inspector(isPresented: $showsTranscript) {
+            .inspector(isPresented: $model.showsTranscript) {
                 TranscriptPanel(chat: model.selection)
                     .inspectorColumnWidth(min: 260, ideal: 320, max: 480)
             }

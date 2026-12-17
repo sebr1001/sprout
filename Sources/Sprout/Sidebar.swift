@@ -6,17 +6,13 @@ import SproutCore
 /// Subjects keep the order they are dragged into, or show the one used last on top.
 struct Sidebar: View {
     @Environment(AppModel.self) private var model
-    /// Subject names, one per line, so folding survives a restart.
-    @AppStorage("collapsedSubjects") private var collapsed = ""
-    /// Subjects whose archive is open, one name per line.
-    @AppStorage("openArchives") private var openArchives = ""
-    @AppStorage("subjectSort") private var sort = SubjectSort.manual
     @State private var deleting: Subject?
     @State private var editing: Subject?
     /// The subject a dragged subject is over.
     @State private var dropTarget: Subject?
 
     var body: some View {
+        @Bindable var model = model
         List(selection: selection) {
             ForEach(subjects) { subject in
                 Section(isExpanded: expanded(subject)) {
@@ -53,7 +49,7 @@ struct Sidebar: View {
                 .help("Add a subject, such as a school subject or a project (⇧⌘N)")
                 Spacer()
                 Menu {
-                    Picker("Sort Subjects", selection: $sort) {
+                    Picker("Sort Subjects", selection: $model.subjectSort) {
                         ForEach(SubjectSort.allCases) { Text($0.name).tag($0) }
                     }
                     .pickerStyle(.inline)
@@ -65,7 +61,7 @@ struct Sidebar: View {
                 .buttonStyle(.borderless)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help(sort == .manual ? "Subjects are in the order you dragged them into. Click to sort them by last use."
+                .help(model.subjectSort == .manual ? "Subjects are in the order you dragged them into. Click to sort them by last use."
                       : "The subject used last is on top. Click to put them in your own order.")
             }
             .padding(.horizontal, 16)
@@ -85,8 +81,8 @@ struct Sidebar: View {
         .confirmationDialog(deleting.map { "Delete “\($0.name)”?" } ?? "", isPresented: deletingShown, presenting: deleting) { subject in
             Button("Move to Trash", role: .destructive) { Task { await model.delete(subject) } }
         } message: { subject in
-            Text(subject.chats.isEmpty ? "The subject's folder goes to the Trash."
-                 : "The subject and its \(subject.chats.count == 1 ? "chat go" : "\(subject.chats.count) chats go") to the Trash, with their transcripts and files.")
+            Text(subject.chats.isEmpty ? "The subject goes to the Trash as an empty folder."
+                 : "The subject and its \(subject.chats.count == 1 ? "chat go" : "\(subject.chats.count) chats go") to the Trash as folders, with their transcripts and files.")
         }
         .sheet(item: $editing) { subject in
             SubjectSettings(subject: subject)
@@ -94,7 +90,7 @@ struct Sidebar: View {
     }
 
     private var subjects: [Subject] {
-        switch sort {
+        switch model.subjectSort {
         case .manual: model.library.subjects
         case .recent: model.library.subjects.sorted { $0.lastActivity > $1.lastActivity }
         }
@@ -114,8 +110,7 @@ struct Sidebar: View {
                 Button("New Chat") { model.newChat(in: subject) }
                 Button("Settings…") { editing = subject }
                 Button("Rename…") { model.naming = .subject(subject) }
-                Button("Show in Finder") { model.showInFinder(subject.folder) }
-                if sort == .manual {
+                if model.subjectSort == .manual {
                     Divider()
                     Button("Move Up") { model.library.move(subject, by: -1) }
                         .disabled(model.library.subjects.first === subject)
@@ -125,7 +120,7 @@ struct Sidebar: View {
                 Divider()
                 Button("Delete…", role: .destructive) { deleting = subject }
             }
-        if sort == .manual {
+        if model.subjectSort == .manual {
             name
                 .draggable(subject.name)
                 .dropDestination(for: String.self) { names, _ in
@@ -150,21 +145,19 @@ struct Sidebar: View {
 
     private func expanded(_ subject: Subject) -> Binding<Bool> {
         Binding {
-            !collapsed.split(separator: "\n").contains { $0 == subject.name }
+            !subject.collapsed
         } set: { open in
-            var names = collapsed.split(separator: "\n").map(String.init).filter { $0 != subject.name }
-            if !open { names.append(subject.name) }
-            collapsed = names.joined(separator: "\n")
+            subject.collapsed = !open
+            model.save(subject)
         }
     }
 
     private func archiveOpen(_ subject: Subject) -> Binding<Bool> {
         Binding {
-            openArchives.split(separator: "\n").contains { $0 == subject.name }
+            subject.archiveOpen
         } set: { open in
-            var names = openArchives.split(separator: "\n").map(String.init).filter { $0 != subject.name }
-            if open { names.append(subject.name) }
-            openArchives = names.joined(separator: "\n")
+            subject.archiveOpen = open
+            model.save(subject)
         }
     }
 }
@@ -299,10 +292,11 @@ struct ChatMenu: View {
         Button(chat.record.archived ? "Unarchive" : "Archive", systemImage: chat.record.archived ? "tray.and.arrow.up" : "archivebox") {
             model.setArchived(chat, !chat.record.archived)
         }
-        Button("Show in Finder", systemImage: "folder") { model.showInFinder(chat.folder) }
+        Button("Show Files in Finder", systemImage: "folder") { model.showInFinder(chat.attachments) }
+            .disabled(!FileManager.default.fileExists(atPath: chat.attachments.path))
         Divider()
         Button("Delete", systemImage: "trash", role: .destructive) { Task { await model.delete(chat) } }
-            .help("Moves the chat with its transcript and files to the Trash")
+            .help("Moves the chat with its transcript and files to the Trash, as a folder")
     }
 }
 

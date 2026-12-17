@@ -1,58 +1,75 @@
-import Foundation
+import AppKit
 import Observation
 import SproutCore
 
-/// The subjects and their chats, stored as plain folders in ~/Library/Application Support/Sprout: one folder per
-/// subject with its settings in subject.json, in it one folder per chat with chat.json (questions and answers),
-/// Transcript.txt (what was heard, as text) and Attachments (the files sent along). No audio is stored.
+/// The subjects and their chats, in the database in ~/Library/Application Support/Sprout (Sprout.sqlite) with the
+/// settings. Attached files are in its Attachments folder, one folder per chat. No audio is stored.
 @MainActor @Observable
 final class Library {
-    static let folder = URL.applicationSupportDirectory.appending(path: "Sprout", directoryHint: .isDirectory)
+    nonisolated static let folder = URL.applicationSupportDirectory.appending(path: "Sprout", directoryHint: .isDirectory)
+    nonisolated static let attachments = folder.appending(path: "Attachments", directoryHint: .isDirectory)
+    /// Where the folders of Sprout 1.3 and older go, unchanged, when they move into the database.
+    nonisolated static let oldFolders = folder.appending(path: "Folders from Sprout 1.3", directoryHint: .isDirectory)
 
-    /// Sprout was called LiveAnswer until 2026-12-16: takes over its chats folder and its settings on first launch.
-    static func moveOldData() {
-        let old = URL.applicationSupportDirectory.appending(path: "LiveAnswer", directoryHint: .isDirectory)
+    /// Opened on first use, at launch.
+    nonisolated static let database = openDatabase()
+
+    /// Opens Sprout.sqlite. Without one, the subject folders of Sprout 1.3 and older move aside unchanged and are read
+    /// into it; until that succeeds they stay there and it is tried again at the next launch. Quits when the database
+    /// can't be opened, so nothing gets saved where it would be lost.
+    private nonisolated static func openDatabase() -> Database {
         let files = FileManager.default
-        if files.fileExists(atPath: old.path), !files.fileExists(atPath: folder.path) {
-            try? files.moveItem(at: old, to: folder)
+        let url = folder.appending(path: "Sprout.sqlite")
+        do {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+            if !files.fileExists(atPath: url.path) {
+                let subjects = folders(in: folder).filter { $0 != oldFolders.lastPathComponent }
+                if !subjects.isEmpty { try files.createDirectory(at: oldFolders, withIntermediateDirectories: true) }
+                for name in subjects {
+                    try files.moveItem(at: folder.appending(path: name), to: oldFolders.appending(path: name))
+                }
+            }
+            let database = try Database(at: url)
+            if files.fileExists(atPath: oldFolders.path), database.setting(FolderImport.doneKey) == nil {
+                let defaults = UserDefaults.standard.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "local.sprout") ?? [:]
+                let result = try FolderImport.run(from: oldFolders, into: database, attachments: attachments, defaults: defaults)
+                if !result.skipped.isEmpty {
+                    alert("Some chats couldn't be read",
+                          "They are left as they were in “\(oldFolders.path)”: \(result.skipped.joined(separator: ", ")).")
+                }
+            }
+            return database
+        } catch {
+            alert("Sprout couldn't open its chats",
+                  "\(error.localizedDescription)\n\nYour chats are unchanged in “\(folder.path)”.")
+            exit(1)
         }
-        let defaults = UserDefaults.standard
-        if !defaults.bool(forKey: "tookOldSettings"), let settings = defaults.persistentDomain(forName: "local.liveanswer") {
-            for (key, value) in settings where defaults.object(forKey: key) == nil { defaults.set(value, forKey: key) }
+    }
+
+    private nonisolated static func alert(_ title: String, _ text: String) {
+        MainActor.assumeIsolated {
+            let alert = NSAlert()
+            alert.messageText = title
+            alert.informativeText = text
+            alert.runModal()
         }
-        defaults.set(true, forKey: "tookOldSettings")
     }
 
     /// In the order the person dragged them into, the others after them by name.
     private(set) var subjects: [Subject] = []
 
     private var files: FileManager { .default }
+    private var database: Database { Self.database }
 
-    /// Reads every subject and chat. Returns the chat folders that couldn't be read; they stay untouched.
-    func load() -> [String] {
-        try? files.createDirectory(at: Self.folder, withIntermediateDirectories: true)
-        var unreadable: [String] = []
-        subjects = folders(in: Self.folder).map { name in
-            let subject = Subject(name: name)
-            if let data = try? Data(contentsOf: subject.settingsFile), let record = try? SubjectRecord.decoded(from: data) {
-                subject.record = record
-            }
-            subject.chats = folders(in: subject.folder).compactMap { folderName in
-                let folder = subject.folder.appending(path: folderName, directoryHint: .isDirectory)
-                // A folder without chat.json is something else, such as one made in Finder.
-                guard let data = try? Data(contentsOf: folder.appending(path: "chat.json")) else { return nil }
-                guard let record = try? ChatRecord.decoded(from: data) else {
-                    unreadable.append("\(name)/\(folderName)")
-                    return nil
-                }
-                let text = (try? String(contentsOf: folder.appending(path: "Transcript.txt"), encoding: .utf8)) ?? ""
-                return Chat(subject: subject, folderName: folderName, record: record,
-                            transcript: Transcript(lines: Transcript.lines(fromFile: text)))
-            }
-            return subject
+    /// Reads every subject and chat.
+    func load() throws {
+        subjects = try database.subjects().map(Subject.init)
+        let byID = Dictionary(uniqueKeysWithValues: subjects.map { ($0.id, $0) })
+        for row in try database.chats() {
+            guard let subject = byID[row.subjectID] else { continue }
+            subject.chats.append(Chat(id: row.id, subject: subject, record: row.record, transcript: Transcript(lines: row.lines)))
         }
         sortSubjects()
-        return unreadable
     }
 
     func chat(withID id: UUID?) -> Chat? {
@@ -64,8 +81,8 @@ final class Library {
     @discardableResult
     func newSubject(named name: String) throws -> Subject {
         let name = try subjectName(name, except: nil)
-        let subject = Subject(name: name)
-        try files.createDirectory(at: subject.folder, withIntermediateDirectories: true)
+        let subject = Subject(Database.SubjectRow(name: name))
+        try save(subject)
         subjects.append(subject)
         sortSubjects()
         return subject
@@ -74,31 +91,47 @@ final class Library {
     func rename(_ subject: Subject, to name: String) throws {
         let name = try subjectName(name, except: subject)
         guard name != subject.name else { return }
-        try files.moveItem(at: subject.folder, to: Self.folder.appending(path: name, directoryHint: .isDirectory))
-        order = order.map { $0 == subject.name ? name : $0 }
+        let old = subject.name
         subject.name = name
+        do {
+            try save(subject)
+        } catch {
+            subject.name = old
+            throw error
+        }
         sortSubjects()
     }
 
-    /// Moves the subject's folder with all its chats to the Trash, from where it can be put back.
+    /// Puts the subject with all its chats into the Trash as folders, from where they can still be read, and deletes it.
     func delete(_ subject: Subject) throws {
-        try files.trashItem(at: subject.folder, resultingItemURL: nil)
+        let folder = try trashFolder().appending(path: subject.name, directoryHint: .isDirectory)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        for chat in subject.chats { try write(chat, into: folder) }
+        try files.trashItem(at: folder, resultingItemURL: nil)
+        try database.deleteSubject(subject.id)
+        for chat in subject.chats { try? files.removeItem(at: chat.attachments) }
         subjects.removeAll { $0 === subject }
-        order.removeAll { $0 == subject.name }
     }
 
     func save(_ subject: Subject) throws {
-        try subject.record.encoded().write(to: subject.settingsFile, options: .atomic)
+        try database.save(Database.SubjectRow(id: subject.id, name: subject.name, position: subject.position,
+                                              language: subject.record.language, collapsed: subject.collapsed,
+                                              archiveOpen: subject.archiveOpen))
     }
 
     /// Puts `subject` where `target` is: after it when it came from above, before it when it came from below.
     func move(_ subject: Subject, to target: Subject) {
         guard let from = subjects.firstIndex(where: { $0 === subject }),
               let to = subjects.firstIndex(where: { $0 === target }), from != to else { return }
-        var names = subjects.map(\.name)
-        names.remove(at: from)
-        names.insert(subject.name, at: to)
-        order = names
+        var order = subjects
+        order.remove(at: from)
+        order.insert(subject, at: to)
+        try? database.transaction {
+            for (position, subject) in order.enumerated() {
+                subject.position = position
+                try save(subject)
+            }
+        }
         sortSubjects()
     }
 
@@ -116,61 +149,68 @@ final class Library {
         return name
     }
 
-    /// Subject names in the order the person dragged them into; empty until they do.
-    private var order: [String] {
-        get { UserDefaults.standard.stringArray(forKey: "subjectOrder") ?? [] }
-        set { UserDefaults.standard.set(newValue, forKey: "subjectOrder") }
-    }
-
     private func sortSubjects() {
-        let order = self.order
         subjects.sort { a, b in
-            let (i, j) = (order.firstIndex(of: a.name) ?? .max, order.firstIndex(of: b.name) ?? .max)
+            let (i, j) = (a.position ?? .max, b.position ?? .max)
             return i != j ? i < j : a.name.localizedStandardCompare(b.name) == .orderedAscending
         }
     }
 
     // MARK: Chats
 
-    /// A new chat, titled with the date and time; its folder is named after the moment it was made.
+    /// A new chat, titled with the date and time.
     func newChat(in subject: Subject) throws -> Chat {
         let now = Date.now
-        let folderName = FileNames.unique(Self.folderStamp.string(from: now), taken: subject.chats.map(\.folderName))
-        let chat = Chat(subject: subject, folderName: folderName,
+        let chat = Chat(id: UUID(), subject: subject,
                         record: ChatRecord(title: now.formatted(.dateTime.day().month(.wide).hour().minute()), created: now),
                         transcript: Transcript())
-        try files.createDirectory(at: chat.folder, withIntermediateDirectories: true)
         try save(chat)
         subject.chats.append(chat)
         return chat
     }
 
     func save(_ chat: Chat) throws {
-        try chat.record.encoded().write(to: chat.folder.appending(path: "chat.json"), options: .atomic)
+        try database.save(chat.record, chat: chat.id, subject: chat.subject.id)
     }
 
-    /// Moves the chat's folder to the Trash, from where it can be put back.
+    /// Puts the chat into the Trash as a folder, from where it can still be read, and deletes it.
     func delete(_ chat: Chat) throws {
-        try files.trashItem(at: chat.folder, resultingItemURL: nil)
+        try files.trashItem(at: try write(chat, into: trashFolder()), resultingItemURL: nil)
+        try database.deleteChat(chat.id)
+        try? files.removeItem(at: chat.attachments)
         chat.subject.chats.removeAll { $0 === chat }
     }
 
-    /// Adds a finished line of speech to the chat and to its Transcript.txt.
-    func addLine(_ text: String, to chat: Chat) throws {
-        guard let line = chat.transcript.add(text, at: .now) else { return }
-        let url = chat.folder.appending(path: "Transcript.txt")
-        let data = Data(Transcript.fileLine(line).utf8)
-        if files.fileExists(atPath: url.path) {
-            let handle = try FileHandle(forWritingTo: url)
-            defer { try? handle.close() }
-            try handle.seekToEnd()
-            try handle.write(contentsOf: data)
-        } else {
-            try data.write(to: url)
-        }
+    /// A new empty folder for what goes to the Trash.
+    private func trashFolder() throws -> URL {
+        let folder = files.temporaryDirectory.appending(path: "Sprout/\(UUID().uuidString)", directoryHint: .isDirectory)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
     }
 
-    /// Copies files into the chat's Attachments folder and returns their names there.
+    /// The chat as a folder named after its title, as Sprout 1.3 kept it: chat.json, Transcript.txt and a copy of
+    /// its Attachments.
+    @discardableResult
+    private func write(_ chat: Chat, into parent: URL) throws -> URL {
+        let title = FileNames.safe(chat.record.title)
+        let name = FileNames.unique(title.isEmpty ? "Chat" : title, taken: (try? files.contentsOfDirectory(atPath: parent.path)) ?? [])
+        let folder = parent.appending(path: name, directoryHint: .isDirectory)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        try chat.record.encoded().write(to: folder.appending(path: "chat.json"))
+        try Data(chat.transcript.lines.map(Transcript.fileLine).joined().utf8).write(to: folder.appending(path: "Transcript.txt"))
+        if files.fileExists(atPath: chat.attachments.path) {
+            try files.copyItem(at: chat.attachments, to: folder.appending(path: "Attachments"))
+        }
+        return folder
+    }
+
+    /// Adds a finished line of speech to the chat and saves it.
+    func addLine(_ text: String, to chat: Chat) throws {
+        guard let line = chat.transcript.add(text, at: .now) else { return }
+        try database.add(line, toChat: chat.id)
+    }
+
+    /// Copies files into the chat's attachments folder and returns their names there.
     func attach(_ urls: [URL], to chat: Chat) throws -> [String] {
         guard !urls.isEmpty else { return [] }
         let folder = chat.attachments
@@ -185,32 +225,31 @@ final class Library {
         }
     }
 
-    private func folders(in url: URL) -> [String] {
-        let items = (try? files.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)) ?? []
+    private nonisolated static func folders(in url: URL) -> [String] {
+        let items = (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey],
+                                                                  options: .skipsHiddenFiles)) ?? []
         return items.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }.map(\.lastPathComponent)
     }
-
-    /// Sorts by time in Finder: "2026-12-15 14.30.05".
-    private static let folderStamp: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        return formatter
-    }()
 }
 
-/// A subject, such as a school subject or a project, with its chats. Its name is its folder's name.
+/// A subject, such as a school subject or a project, with its chats.
 @MainActor @Observable
 final class Subject: Identifiable {
+    let id: UUID
     var name: String
     var chats: [Chat] = []
     /// Its own settings, such as the language spoken in it.
-    var record = SubjectRecord()
+    var record: SubjectRecord
+    /// Where the person dragged it; nil until then.
+    var position: Int?
+    /// Folded away in the sidebar.
+    var collapsed: Bool
+    var archiveOpen: Bool
 
-    init(name: String) { self.name = name }
-
-    var folder: URL { Library.folder.appending(path: name, directoryHint: .isDirectory) }
-    var settingsFile: URL { folder.appending(path: "subject.json") }
+    init(_ row: Database.SubjectRow) {
+        (id, name, record, position, collapsed, archiveOpen) =
+            (row.id, row.name, SubjectRecord(language: row.language), row.position, row.collapsed, row.archiveOpen)
+    }
 
     /// nil for the language chosen in Settings.
     var language: AppModel.Language? { record.language.flatMap(AppModel.Language.init(rawValue:)) }
@@ -226,9 +265,8 @@ final class Subject: Identifiable {
 /// One chat, such as a lesson: its questions and answers, what was heard and the attached files.
 @MainActor @Observable
 final class Chat: Identifiable {
-    let id = UUID()
+    let id: UUID
     var subject: Subject
-    let folderName: String
     var record: ChatRecord
     var transcript: Transcript
     /// Waiting for Claude, or an answer is coming in.
@@ -237,15 +275,15 @@ final class Chat: Identifiable {
     var activity: String?
     @ObservationIgnored var task: Task<Void, Never>?
 
-    init(subject: Subject, folderName: String, record: ChatRecord, transcript: Transcript) {
+    init(id: UUID, subject: Subject, record: ChatRecord, transcript: Transcript) {
+        self.id = id
         self.subject = subject
-        self.folderName = folderName
         self.record = record
         self.transcript = transcript
     }
 
-    var folder: URL { subject.folder.appending(path: folderName, directoryHint: .isDirectory) }
-    var attachments: URL { folder.appending(path: "Attachments", directoryHint: .isDirectory) }
+    /// Its attached files; the folder exists once there is one.
+    var attachments: URL { Library.attachments.appending(path: id.uuidString, directoryHint: .isDirectory) }
     func file(_ name: String) -> URL { attachments.appending(path: name) }
 
     var lastActivity: Date {

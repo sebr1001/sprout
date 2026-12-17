@@ -28,7 +28,7 @@ Then download `Sprout.dmg` from [Releases](https://github.com/sebr1001/sprout/re
 
 ## Privacy
 
-Speech is turned into text on the Mac by Apple's speech model. No audio is saved or sent anywhere. Chats, transcripts and attached files are kept in `~/Library/Application Support/Sprout`. Only when you ask for an answer does Sprout send the chat's transcript, earlier answers and attached files to the provider chosen in Settings, under your own account.
+Speech is turned into text on the Mac by Apple's speech model. No audio is saved or sent anywhere. Chats, transcripts and settings are kept in one SQLite database, `Sprout.sqlite`, with the attached files next to it in `~/Library/Application Support/Sprout`. Only when you ask for an answer does Sprout send the chat's transcript, earlier answers and attached files to the provider chosen in Settings, under your own account.
 
 ## Limits
 

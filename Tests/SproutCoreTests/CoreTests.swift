@@ -293,3 +293,80 @@ import Testing
     #expect(!isNewer(tag: "v1.1.0", than: "1.1.0"))
     #expect(!isNewer(tag: "v1.0.1", than: "1.1.0"))
 }
+
+@Test func savesChatsSubjectsAndSettings() throws {
+    let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let url = folder.appending(path: "Sprout.sqlite")
+    var database: Database? = try Database(at: url)
+    let subject = Database.SubjectRow(name: "Mathe", position: 3, language: "de_DE", collapsed: true)
+    let record = ChatRecord(title: "Stunde 1", created: Date(timeIntervalSince1970: 1_800_000_000), archived: true, turns: [
+        .init(asked: Date(timeIntervalSince1970: 1_800_000_100), question: nil, files: ["Tafel.png"], answer: "391"),
+        .init(asked: Date(timeIntervalSince1970: 1_800_000_200), question: nil, kind: .summary),
+    ])
+    let chat = UUID()
+    let line = Transcript.Line(text: "Seite 42.", time: Date(timeIntervalSince1970: 1_800_000_050.5))
+    try database!.save(subject)
+    try database!.save(record, chat: chat, subject: subject.id)
+    try database!.add(line, toChat: chat)
+    try database!.set("en_US", for: "language")
+    // A failed change leaves nothing behind, also inside another one.
+    struct Stop: Error {}
+    try database!.transaction {
+        try database!.set("1", for: "kept")
+        #expect(throws: Stop.self) { try database!.transaction { try database!.set("1", for: "dropped"); throw Stop() } }
+    }
+    database = nil
+
+    let reopened = try Database(at: url)
+    #expect(try reopened.subjects() == [subject])
+    let chats = try reopened.chats()
+    #expect(chats.map(\.id) == [chat] && chats[0].subjectID == subject.id)
+    #expect(chats[0].record == record && chats[0].lines == [line])
+    #expect(reopened.setting("language") == "en_US" && reopened.setting("kept") == "1" && reopened.setting("dropped") == nil)
+    #expect(try reopened.rows("PRAGMA user_version").first?[0] as? Int == Database.migrations.count)
+    // Deleting the subject takes its chats, their questions and transcripts with it.
+    try reopened.deleteSubject(subject.id)
+    #expect(try reopened.chats().isEmpty)
+    #expect(try reopened.rows("SELECT count(*) FROM turns UNION ALL SELECT count(*) FROM transcript_lines").map { $0[0] as? Int } == [0, 0])
+}
+
+@Test func importsTheFoldersOfSprout13() throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    defer { try? files.removeItem(at: root) }
+    let old = root.appending(path: "Old"), chatFolder = old.appending(path: "P2 Englisch/2026-12-16 11.56.41")
+    try files.createDirectory(at: chatFolder.appending(path: "Attachments"), withIntermediateDirectories: true)
+    try files.createDirectory(at: old.appending(path: "Leer"), withIntermediateDirectories: true)
+    try files.createDirectory(at: old.appending(path: "Kaputt/2026-12-16 08.00.00"), withIntermediateDirectories: true)
+    try Data("nicht json".utf8).write(to: old.appending(path: "Kaputt/2026-12-16 08.00.00/chat.json"))
+    try SubjectRecord(language: "en_US").encoded().write(to: old.appending(path: "P2 Englisch/subject.json"))
+    let record = ChatRecord(title: "Englisch", created: Date(timeIntervalSince1970: 1_800_000_000),
+                            turns: [.init(asked: Date(timeIntervalSince1970: 1_800_000_100), question: "Was?", files: ["Blatt.pdf"], answer: "Das.")])
+    try record.encoded().write(to: chatFolder.appending(path: "chat.json"))
+    let line = Transcript.Line(text: "Good morning.", time: Date(timeIntervalSince1970: 1_800_000_060))
+    try Data(Transcript.fileLine(line).utf8).write(to: chatFolder.appending(path: "Transcript.txt"))
+    try Data("%PDF".utf8).write(to: chatFolder.appending(path: "Attachments/Blatt.pdf"))
+    let database = try Database(at: root.appending(path: "Sprout.sqlite"))
+    let attachments = root.appending(path: "Attachments")
+
+    let result = try FolderImport.run(from: old, into: database, attachments: attachments, defaults: [
+        "subjectOrder": ["Leer", "P2 Englisch"], "collapsedSubjects": "Leer\nP2 Englisch", "openArchives": "Leer",
+        "keepsAwake": NSNumber(value: false), "language": "de_DE", "selectedChat": "P2 Englisch/2026-12-16 11.56.41", "window": "x",
+    ])
+
+    #expect(result == .init(chats: 1, skipped: ["Kaputt/2026-12-16 08.00.00"]))
+    let subjects = try database.subjects().sorted { $0.name < $1.name }
+    #expect(subjects.map(\.name) == ["Kaputt", "Leer", "P2 Englisch"])
+    #expect(subjects.map(\.position) == [nil, 0, 1] && subjects.map(\.collapsed) == [false, true, true])
+    #expect(subjects.map(\.archiveOpen) == [false, true, false] && subjects[2].language == "en_US")
+    let chat = try #require(try database.chats().first)
+    #expect(chat.subjectID == subjects[2].id && chat.record == record && chat.lines == [line])
+    #expect(files.contentsEqual(atPath: attachments.appending(path: "\(chat.id.uuidString)/Blatt.pdf").path,
+                                andPath: chatFolder.appending(path: "Attachments/Blatt.pdf").path))
+    #expect(database.setting("keepsAwake") == "0" && database.setting("language") == "de_DE" && database.setting("window") == nil)
+    #expect(database.setting("selectedChat") == chat.id.uuidString && database.setting(FolderImport.doneKey) == "1")
+    // The old folders are only read.
+    #expect(files.fileExists(atPath: chatFolder.appending(path: "Attachments/Blatt.pdf").path))
+}
