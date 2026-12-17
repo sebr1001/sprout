@@ -47,4 +47,8 @@ struct SproutApp: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     // Without a window nobody sees that the microphone is still on.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { await UpdateCheck.run() }
+    }
 }

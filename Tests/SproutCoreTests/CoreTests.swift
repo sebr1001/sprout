@@ -273,3 +273,10 @@ import Testing
         .init(id: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)"),
     ])
 }
+
+@Test func comparesReleaseTags() {
+    #expect(isNewer(tag: "v1.2.0", than: "1.1.0"))
+    #expect(isNewer(tag: "v1.10.0", than: "1.9.0"))
+    #expect(!isNewer(tag: "v1.1.0", than: "1.1.0"))
+    #expect(!isNewer(tag: "v1.0.1", than: "1.1.0"))
+}
