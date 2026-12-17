@@ -33,15 +33,25 @@ public struct ModelChoice: Hashable, Identifiable, Sendable {
             }
     }
 
-    /// The output of `agy models`: one model per line, its id, then after two or more spaces its name, such as
-    /// "gemini-4-neon-high   Gemini 4 Neon (High)". Orchestrator is left out: it plans coding work with two models.
+    /// The output of `agy models`: one model per line, its id, then after a tab its name, such as
+    /// "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)". Google's docs show spaces there, so those count too.
+    /// Orchestrator is left out: it plans coding work with two models. Each model comes once per thinking level, in no
+    /// particular order, so the levels are sorted from least to most thinking.
     public static func antigravityList(_ text: String) -> [ModelChoice] {
-        text.split(separator: "\n").compactMap { line in
-            guard let gap = line.firstRange(of: "  ") else { return nil }
+        let models = text.split(separator: "\n").compactMap { line -> ModelChoice? in
+            guard let gap = line.firstRange(of: "\t") ?? line.firstRange(of: "  ") else { return nil }
             let id = line[..<gap.lowerBound].trimmingCharacters(in: .whitespaces)
             let name = line[gap.upperBound...].trimmingCharacters(in: .whitespaces)
             guard !id.isEmpty, !name.isEmpty, !id.contains(" "), !id.contains("orchestrator") else { return nil }
             return ModelChoice(id: id, name: name)
         }
+        let levels = ["minimal", "low", "medium", "high", "xhigh", "max"]
+        let base = { (id: String) in id.split(separator: "-").dropLast().joined(separator: "-") }
+        let bases = models.map { base($0.id) }
+        func key(_ index: Int) -> (Int, Int, Int) {
+            let level = models[index].id.split(separator: "-").last.map(String.init) ?? ""
+            return (bases.firstIndex(of: bases[index])!, levels.firstIndex(of: level) ?? levels.count, index)
+        }
+        return models.indices.sorted { key($0) < key($1) }.map { models[$0] }
     }
 }

@@ -262,13 +262,26 @@ import Testing
     ])
     #expect(ModelChoice.codexCatalog("Not logged in").isEmpty)
 
+    // `agy models` 1.5.32 on a free account, with the note it prints on stderr.
+    let free = "Fetching available models...\n" + """
+    gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)
+    gemini-4-hydrogen-xhigh\tGemini 4 Hydrogen (XHigh)
+    gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)
+    gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
+    """
+    #expect(ModelChoice.antigravityList(free).map(\.id)
+            == ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-high", "gemini-4-hydrogen-xhigh"])
+
+    // As Google's docs show it, with spaces.
     let list = """
     gemini-4-neon-high            Gemini 4 Neon (High)
     gemini-4-hydrogen-medium      Gemini 4 Hydrogen (Medium)
     gemini-pro-orchestrator-neon  Orchestrator (Neon)
+    gemini-4-neon-low             Gemini 4 Neon (Low)
     ...
     """
     #expect(ModelChoice.antigravityList(list) == [
+        .init(id: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)"),
         .init(id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)"),
         .init(id: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)"),
     ])
