@@ -1,4 +1,8 @@
-# Sprout
+<p align="center">
+  <img src="Resources/Sprout.png" width="160" alt="Sprout app icon">
+</p>
+
+<h1 align="center">Sprout</h1>
 
 Sprout is a Mac app for lessons and meetings. It listens, writes down what is said, and lets Claude answer questions about it. Press Quick Answer and Claude answers the question that was just asked in the room, in a few short points. You can also type your own question or attach a photo of the board or a worksheet.
 
