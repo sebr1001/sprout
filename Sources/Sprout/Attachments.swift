@@ -1,5 +1,6 @@
 import AppKit
 import ImageIO
+import PDFKit
 import UniformTypeIdentifiers
 import SproutCore
 
@@ -36,6 +37,41 @@ enum Attachments {
         CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.85] as CFDictionary)
         guard CGImageDestinationFinalize(destination) else { return nil }
         return .init(mediaType: transparent ? "image/png" : "image/jpeg", data: output as Data, name: name)
+    }
+
+    /// Most pages of a scanned PDF that go along as pictures.
+    static let scanPageLimit = 20
+
+    /// The files for Codex and the Antigravity CLI, which read images but not PDFs: each image as `prepare` makes it,
+    /// saved in `folder`; a PDF as its text, or for a scan without text, its first pages as JPEG images.
+    static func flatten(_ urls: [URL], into folder: URL) -> (images: [URL], text: String) {
+        var images: [URL] = [], texts: [String] = []
+        func save(_ data: Data, as name: String) {
+            let taken = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+            let url = folder.appending(path: FileNames.unique(name, taken: taken, isFile: true))
+            if (try? data.write(to: url)) != nil { images.append(url) }
+        }
+        for url in urls {
+            let base = url.deletingPathExtension().lastPathComponent
+            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .pdf) == true {
+                guard let pdf = PDFDocument(url: url) else { continue }
+                let text = (pdf.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    texts.append("Text of \(url.lastPathComponent):\n\(text)")
+                    continue
+                }
+                for index in 0..<min(pdf.pageCount, scanPageLimit) {
+                    guard let tiff = pdf.page(at: index)?.thumbnail(of: CGSize(width: 2000, height: 2000), for: .mediaBox).tiffRepresentation,
+                          let jpeg = NSBitmapImageRep(data: tiff)?.representation(using: .jpeg, properties: [.compressionFactor: 0.85])
+                    else { continue }
+                    save(jpeg, as: "\(base) page \(index + 1).jpg")
+                }
+            } else if let file = prepare(url) {
+                // A converted photo, such as HEIC, is a JPEG now; its name says so.
+                save(file.data, as: base + "." + (UTType(mimeType: file.mediaType)?.preferredFilenameExtension ?? "jpg"))
+            }
+        }
+        return (images, texts.joined(separator: "\n\n"))
     }
 
     /// Files copied in Finder, or a picture such as a screenshot taken with Control held. Empty when the clipboard

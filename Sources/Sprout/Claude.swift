@@ -20,7 +20,7 @@ enum Claude {
         }
     }
 
-    /// How much Claude thinks before answering, Claude Code's `--effort`.
+    /// How much the model thinks before answering: `--effort` in Claude Code, `model_reasoning_effort` in Codex.
     enum Effort: String, CaseIterable, Identifiable {
         case low, medium, high, xhigh, max
         var id: Self { self }
@@ -69,23 +69,22 @@ enum Claude {
     """
 
     static let notInstalled = """
-    Claude Code isn't installed on this Mac. Sprout reaches Claude through it. Install it in Terminal with \
-    curl -fsSL https://claude.ai/install.sh | bash and then click Connect Claude in Settings.
+    Claude Code isn't installed on this Mac. Sprout reaches Claude through it. Click Connect Claude in Settings (⌘,) \
+    to install it with Anthropic's installer and sign in.
     """
 
-    struct Account {
-        var signedIn: Bool
-        /// The subscription, such as "max" or "pro"; nil when Claude Code uses an API key.
-        var plan: String?
-    }
+    /// Settings' model list.
+    static let choices = Model.allCases.map { ModelChoice(id: $0.rawValue, name: $0.name, efforts: Effort.allCases.map(\.rawValue)) }
 
     /// nil when Claude Code isn't installed.
     static func account() async -> Account? {
         await Task.detached {
-            guard let claude = tool("claude") else { return nil }
-            let status = run(claude, ["auth", "status", "--json"])
+            guard let claude = Command.tool("claude") else { return nil }
+            let status = Command.run(claude, ["auth", "status", "--json"])
             let json = (try? JSONSerialization.jsonObject(with: Data(status.output.utf8))) as? [String: Any]
-            return Account(signedIn: json?["loggedIn"] as? Bool ?? false, plan: json?["subscriptionType"] as? String)
+            // The subscription, such as "max" or "pro"; none when Claude Code uses an API key.
+            let plan = json?["subscriptionType"] as? String
+            return Account(signedIn: json?["loggedIn"] as? Bool ?? false, label: plan.map { "Claude \($0.capitalized)" })
         }.value
     }
 
@@ -93,106 +92,23 @@ enum Claude {
     /// Returns what went wrong, or nil.
     static func signIn() async -> String? {
         await Task.detached {
-            guard let claude = tool("claude") else { return notInstalled }
-            let login = run(claude, ["auth", "login", "--claudeai"], timeout: 300)
+            guard let claude = Command.tool("claude") else { return notInstalled }
+            let login = Command.run(claude, ["auth", "login", "--claudeai"], timeout: 300)
             return login.ok ? nil : "Signing in didn't finish. Click Connect Claude to try again."
         }.value
     }
 
-    /// Sends a request made with `Prompt.request`, with the files in the order it names them. Ending the stream early,
-    /// for example by cancelling the task that reads it, stops Claude.
-    static func answer(_ request: String, files: [URL], model: Model, effort: Effort) -> AsyncThrowingStream<ClaudeEvent, Error> {
-        AsyncThrowingStream { continuation in
-            guard let claude = tool("claude") else { return continuation.finish(throwing: Problem(notInstalled)) }
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: claude)
-            process.arguments = ["-p", "--input-format", "stream-json", "--model", model.rawValue, "--effort", effort.rawValue, "--system-prompt", instructions,
-                                 // Web search only; allowed up front, because nobody could approve it in -p mode.
-                                 "--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch",
-                                 "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
-                                 "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
-            process.environment = environment
-            process.currentDirectoryURL = FileManager.default.temporaryDirectory
-            let input = Pipe(), output = Pipe(), errors = Pipe()
-            process.standardInput = input
-            process.standardOutput = output
-            process.standardError = errors
-            continuation.onTermination = { _ in if process.isRunning { process.terminate() } }
-            do {
-                try process.run()
-            } catch {
-                return continuation.finish(throwing: error)
-            }
-            Task.detached {
-                // Through stdin rather than as an argument, so the transcript doesn't show up in the process list.
-                // Files go as image and document blocks; converting a large photo takes a moment, so it happens here.
-                let message = ClaudeInput.message(text: request, files: files.compactMap(Attachments.prepare))
-                try? input.fileHandleForWriting.write(contentsOf: message)
-                try? input.fileHandleForWriting.close()
-            }
-            Task.detached {
-                var ended = false
-                do {
-                    for try await line in output.fileHandleForReading.bytes.lines {
-                        guard let event = ClaudeEvent.parse(line) else { continue }
-                        if case .text = event {} else { ended = true }
-                        continuation.yield(event)
-                    }
-                } catch {}
-                process.waitUntilExit()
-                // Usually the last line says what went wrong; this covers runs that never got that far.
-                if !ended, process.terminationReason == .exit, process.terminationStatus != 0 {
-                    let problem = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    continuation.finish(throwing: Problem("Claude Code stopped: " + (problem.isEmpty ? "exit code \(process.terminationStatus)" : problem)))
-                } else {
-                    continuation.finish()
-                }
-            }
-        }
-    }
-
-    // MARK: Commands
-
-    private static var home: String { ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory() }
-
-    /// Apps opened from the Finder don't get the shell's PATH. Claude Code opens the browser with `open`.
-    private static var environment: [String: String] {
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = (["\(home)/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"]
-            + [environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"]).joined(separator: ":")
-        return environment
-    }
-
-    /// Finds a command-line tool: first in the usual places, then through the login shell.
-    private static func tool(_ name: String) -> String? {
-        let places = [".local/bin", ".claude/local", ".npm-global/bin"].map { "\(home)/\($0)" } + ["/opt/homebrew/bin", "/usr/local/bin"]
-        if let found = places.map({ "\($0)/\(name)" }).first(where: FileManager.default.isExecutableFile) { return found }
-        let shell = run("/bin/zsh", ["-lic", "command -v \(name)"])
-        return shell.output.split(separator: "\n").last.map(String.init).flatMap {
-            $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0) ? $0 : nil
-        }
-    }
-
-    /// Runs a command and waits for it, at most `timeout` seconds.
-    private static func run(_ path: String, _ arguments: [String], timeout: TimeInterval = 30) -> (ok: Bool, output: String) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: path)
-        process.arguments = arguments
-        process.environment = environment
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        process.standardInput = FileHandle.nullDevice
-        do {
-            try process.run()
-        } catch {
-            return (false, error.localizedDescription)
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { if process.isRunning { process.terminate() } }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        let output = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (process.terminationReason == .exit && process.terminationStatus == 0, output)
+    /// Sends a request made with `Prompt.request`, with the files in the order it names them.
+    static func answer(_ request: String, files: [URL], model: String, effort: String?) async -> AsyncThrowingStream<ClaudeEvent, Error> {
+        guard let claude = Command.tool("claude") else { return .failing(notInstalled) }
+        // Files go as image and document blocks; converting a large photo takes a moment, so it happens off the main thread.
+        let message = await Task.detached { ClaudeInput.message(text: request, files: files.compactMap(Attachments.prepare)) }.value
+        let arguments = ["-p", "--input-format", "stream-json", "--model", model, "--system-prompt", instructions,
+                         // Web search only; allowed up front, because nobody could approve it in -p mode.
+                         "--tools", "WebSearch,WebFetch", "--allowedTools", "WebSearch,WebFetch",
+                         "--safe-mode", "--strict-mcp-config", "--no-session-persistence",
+                         "--output-format", "stream-json", "--verbose", "--include-partial-messages"]
+            + (effort.map { ["--effort", $0] } ?? [])
+        return Command.stream(claude, arguments, input: message, name: "Claude Code", parse: { ClaudeEvent.parse($0) })
     }
 }

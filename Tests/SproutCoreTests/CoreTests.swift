@@ -192,3 +192,84 @@ import Testing
     let json = String(decoding: try record.encoded(), as: UTF8.self)
     #expect(json.components(separatedBy: "\"kind\"").count == 2)
 }
+
+@Test func readsCodexStream() {
+    // Lines as `codex app-server` 0.165 printed them, shortened.
+    #expect(ClaudeEvent.parseCodex(#"{"id":0,"result":{"userAgent":"sprout/0.165.0"}}"#) == nil)
+    #expect(ClaudeEvent.parseCodex(#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1"}}}"#) == nil)
+    #expect(ClaudeEvent.parseCodex(#"{"method":"item/agentMessage/delta","params":{"threadId":"t1","turnId":"u1","itemId":"m1","delta":" Eiffelturm"}}"#)
+            == .text(" Eiffelturm"))
+    #expect(ClaudeEvent.parseCodex(#"{"method":"item/started","params":{"item":{"type":"webSearch","id":"w1","query":"Wetter Berlin morgen","action":{"type":"search","query":"Wetter Berlin morgen"}}}}"#)
+            == .searching("Wetter Berlin morgen"))
+    #expect(ClaudeEvent.parseCodex(#"{"method":"item/started","params":{"item":{"type":"webSearch","id":"w2","query":"","action":{"type":"openPage","url":"https://weather.com/"}}}}"#)
+            == .reading("https://weather.com/"))
+    #expect(ClaudeEvent.parseCodex(#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","items":[{"type":"userMessage","id":"x"},{"type":"agentMessage","id":"m0","text":"Ich suche."},{"type":"agentMessage","id":"m1","text":"56","phase":"final_answer"}],"status":"completed","error":null}}}"#)
+            == .done("56"))
+    // Retries come as error notifications; only the failed turn counts.
+    #expect(ClaudeEvent.parseCodex(#"{"method":"error","params":{"error":{"message":"Reconnecting... 2/5"},"willRetry":true,"threadId":"t1","turnId":"u1"}}"#) == nil)
+    #expect(ClaudeEvent.parseCodex(#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","items":[],"status":"failed","error":{"message":"unexpected status 401 Unauthorized"}}}}"#)
+            == .failed("unexpected status 401 Unauthorized"))
+    #expect(ClaudeEvent.parseCodex(#"{"id":1,"error":{"code":-32600,"message":"The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account."}}"#)
+            == .failed("The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account."))
+}
+
+@Test func talksToTheCodexServer() throws {
+    let start = String(decoding: CodexServer.start(model: "gpt-6-luna", instructions: "Be brief.", folder: "/tmp/x"), as: UTF8.self)
+    let lines = start.split(separator: "\n").map { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+    #expect(lines.map { $0?["method"] as? String } == ["initialize", "initialized", "thread/start"])
+    let thread = try #require(lines[2]?["params"] as? [String: Any])
+    #expect(thread["model"] as? String == "gpt-6-luna" && thread["baseInstructions"] as? String == "Be brief.")
+    #expect(thread["sandbox"] as? String == "read-only" && thread["ephemeral"] as? Bool == true)
+
+    #expect(CodexServer.threadID(in: #"{"id":1,"result":{"thread":{"id":"01a2","ephemeral":true}}}"#) == "01a2")
+    #expect(CodexServer.threadID(in: #"{"id":2,"result":{"turn":{"id":"01a3"}}}"#) == nil)
+    #expect(CodexServer.threadID(in: #"{"method":"thread/started","params":{"thread":{"id":"01a2"}}}"#) == nil)
+
+    let turn = try #require(try JSONSerialization.jsonObject(with: CodexServer.turn(threadID: "01a2", text: "Was steht da?",
+                                                                                      images: ["/tmp/x/Tafel.png"], effort: nil)) as? [String: Any])
+    let params = try #require(turn["params"] as? [String: Any])
+    #expect(params["threadId"] as? String == "01a2" && params["effort"] == nil)
+    let input = try #require(params["input"] as? [[String: Any]])
+    #expect(input.map { $0["type"] as? String } == ["localImage", "text"])
+}
+
+@Test func readsAntigravityStream() {
+    // Lines from the Antigravity CLI's headless documentation.
+    #expect(ClaudeEvent.parseAntigravity(#"{"event":"init","conversation_id":"c3b6","init":{"cwd":"/tmp","tools":["run_command"],"permission_mode":"request-review"}}"#) == nil)
+    #expect(ClaudeEvent.parseAntigravity(#"{"event":"step_update","step_update":{"conversation_id":"9ec5","step_index":0,"state":"DONE","step_type":"user_input"}}"#) == nil)
+    #expect(ClaudeEvent.parseAntigravity(#"{"event":"step_update","step_update":{"conversation_id":"9ec5","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"apple"}}"#)
+            == .text("apple"))
+    #expect(ClaudeEvent.parseAntigravity(#"{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"search_web","tool_info":{"name":"search_web","parameters":{"query":"Wetter Berlin morgen"}}}}"#)
+            == .searching("Wetter Berlin morgen"))
+    #expect(ClaudeEvent.parseAntigravity(#"{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"tool","tool_name":"read_url_content","tool_info":{"name":"read_url_content","parameters":{"Url":"https://www.dwd.de/"}}}}"#)
+            == .reading("https://www.dwd.de/"))
+    #expect(ClaudeEvent.parseAntigravity(#"{"event":"step_update","step_update":{"step_index":4,"state":"DONE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"echo hi"}}}}"#) == nil)
+    #expect(ClaudeEvent.parseAntigravity(#"{"event":"result","result":{"conversation_id":"9ec5","status":"SUCCESS","response":"apple\n","num_turns":1}}"#)
+            == .done("apple\n"))
+    #expect(ClaudeEvent.parseAntigravity(#"{"event":"result","result":{"conversation_id":"","status":"ERROR","response":"","error":"invalid model selection"}}"#)
+            == .failed("invalid model selection"))
+    #expect(ClaudeEvent.parseAntigravity(#"{"event":"result","result":{"status":"INTERRUPTED","response":""}}"#)
+            == .failed("Gemini stopped (INTERRUPTED)."))
+}
+
+@Test func listsTheModelsOfAPlan() {
+    let catalog = #"{"models":[{"slug":"gpt-reserve","display_name":"GPT-Reserve","visibility":"hide","priority":1},"#
+        + #"{"slug":"gpt-5.6-luna","display_name":"GPT-5.6-Luna","visibility":"list","priority":4,"default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"}]},"#
+        + #"{"slug":"gpt-6-luna","display_name":"GPT-6-Luna","visibility":"list","priority":2,"default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]}]}"#
+    #expect(ModelChoice.codexCatalog(catalog) == [
+        .init(id: "gpt-6-luna", name: "GPT-6-Luna", efforts: ["low", "medium", "high"], defaultEffort: "medium"),
+        .init(id: "gpt-5.6-luna", name: "GPT-5.6-Luna", efforts: ["low", "medium"], defaultEffort: "medium"),
+    ])
+    #expect(ModelChoice.codexCatalog("Not logged in").isEmpty)
+
+    let list = """
+    gemini-4-neon-high            Gemini 4 Neon (High)
+    gemini-4-hydrogen-medium      Gemini 4 Hydrogen (Medium)
+    gemini-pro-orchestrator-neon  Orchestrator (Neon)
+    ...
+    """
+    #expect(ModelChoice.antigravityList(list) == [
+        .init(id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)"),
+        .init(id: "gemini-4-hydrogen-medium", name: "Gemini 4 Hydrogen (Medium)"),
+    ])
+}

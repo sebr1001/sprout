@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Settings (⌘,): the language people speak, the Quick Answer key, how Claude answers, and where the chats are.
+/// Settings (⌘,): the language people speak, the Quick Answer key, who answers and how, and where the chats are.
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
 
@@ -31,19 +31,24 @@ struct SettingsView: View {
             }
 
             Section {
-                LabeledContent("Account") { account }
-                Picker("Model", selection: $model.claudeModel) {
-                    ForEach(Claude.Model.allCases) { Text($0.name).tag($0) }
+                Picker("Provider", selection: $model.provider) {
+                    ForEach(Provider.allCases) { Text($0.name).tag($0) }
                 }
-                Picker("Thinking", selection: $model.effort) {
-                    ForEach(Claude.Effort.allCases) { Text($0.name).tag($0) }
+                LabeledContent("Account") { account }
+                if !model.models.isEmpty {
+                    Picker("Model", selection: $model.modelID) {
+                        ForEach(model.models) { Text($0.name).tag($0.id) }
+                    }
+                }
+                if !model.efforts.isEmpty {
+                    Picker("Thinking", selection: $model.effort) {
+                        ForEach(model.efforts) { Text($0.name).tag($0) }
+                    }
                 }
             } header: {
-                Text("Claude")
+                Text("Answers")
             } footer: {
-                Text(model.connectionProblem ?? (model.claudeInstalled
-                    ? "Answers come from Claude through Claude Code, with your Claude subscription. Smaller models and less thinking answer sooner."
-                    : Claude.notInstalled))
+                Text(model.connectionProblem ?? (model.installed ? model.provider.about : model.provider.notInstalled))
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
@@ -65,22 +70,23 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .frame(width: 460)
-        .task { await model.refreshClaude() }
+        .task { await model.refreshAccount() }
     }
 
     @ViewBuilder private var account: some View {
         if model.connecting {
             HStack(spacing: 6) {
                 ProgressView().controlSize(.small)
-                Text("Waiting for the sign-in in your browser …")
+                Text(model.installed ? "Waiting for the sign-in in your browser …" : "Installing \(model.provider.tool) …")
             }
         } else if let account = model.account, account.signedIn {
-            Text(account.plan.map { "Claude \($0.capitalized)" } ?? "Connected")
-        } else if model.account == nil, model.claudeInstalled {
+            Text(account.label ?? "Connected")
+        } else if model.account == nil, model.installed {
             ProgressView().controlSize(.small)
         } else {
-            Button("Connect Claude") { Task { await model.connectClaude() } }
-                .help("Sign in with your Claude subscription in the browser")
+            Button("Connect \(model.provider.name)") { Task { await model.connect() } }
+                .help(model.installed ? "Sign in to your \(model.provider.name) account in the browser"
+                      : "Install \(model.provider.tool), then sign in to your \(model.provider.name) account in the browser")
         }
     }
 }

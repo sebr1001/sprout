@@ -50,7 +50,7 @@ struct ChatScreen: View {
                     }
                     .help(showsTranscript ? "Hide the transcript" : "Show what was heard in this chat")
                     SettingsLink { Label("Settings", systemImage: "gearshape") }
-                        .help("Settings: language, Claude account, model and thinking (⌘,)")
+                        .help("Settings: language, account, model and thinking (⌘,)")
                 }
             }
             .inspector(isPresented: $showsTranscript) {
@@ -150,7 +150,7 @@ struct ChatScreen: View {
             }
             .buttonStyle(.plain)
             .disabled(!canSend)
-            .help("Send the question to Claude (Return)")
+            .help("Send the question to \(model.provider.name) (Return)")
             .accessibilityLabel("Send question")
         }
         .padding(.leading, 6)
@@ -166,7 +166,7 @@ struct ChatScreen: View {
         .buttonStyle(.green)
         .keyboardShortcut(quickAnswerShortcut)
         .disabled(!canQuickAnswer)
-        .help("Claude answers the latest question asked in this chat (\(model.quickAnswerKey.name))")
+        .help("\(model.provider.name) answers the latest question asked in this chat (\(model.quickAnswerKey.name))")
     }
 
     /// Continues the last quick answer with points not said yet.
@@ -635,7 +635,7 @@ private struct NewChatPage: View {
     }
 }
 
-/// One question with its answer. A quick answer starts with the question Claude found, in bold.
+/// One question with its answer. A quick answer starts with the question the model found, in bold.
 private struct TurnView: View {
     let chat: Chat
     let turn: ChatRecord.Turn
@@ -662,7 +662,7 @@ private struct TurnView: View {
             } else if live {
                 HStack(spacing: 10) {
                     ProgressView().controlSize(.small)
-                    Text(chat.activity ?? "Claude is thinking …").foregroundStyle(Palette.label)
+                    Text(chat.activity ?? "Thinking …").foregroundStyle(Palette.label)
                 }
             } else {
                 Text("No answer.").foregroundStyle(Palette.label)

@@ -31,7 +31,7 @@ struct ContentView: View {
             default: typedName = ""
             }
         }
-        .task { await model.refreshClaude() }
+        .task { await model.refreshAccount() }
     }
 
     private var namingShown: Binding<Bool> {

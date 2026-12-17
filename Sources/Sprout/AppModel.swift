@@ -26,7 +26,7 @@ final class AppModel {
         case newSubject, subject(Subject), chat(Chat)
     }
 
-    /// Most files sent with one request, the newest kept, so a long chat stays within what Claude accepts at once.
+    /// Most files sent with one request, the newest kept, so a long chat stays within what the models accept at once.
     static let fileLimit = 15
 
     let library = Library()
@@ -46,11 +46,11 @@ final class AppModel {
     /// Asking for the microphone or downloading the speech model.
     private(set) var starting = false
     private(set) var listeningSince: Date?
-    /// nil until checked, and when Claude Code isn't installed.
-    private(set) var account: Claude.Account?
-    private(set) var claudeInstalled = true
+    /// nil until checked, and when the provider's command-line tool isn't installed.
+    private(set) var account: Account?
+    private(set) var installed = true
     private(set) var connecting = false
-    /// Why connecting to Claude failed, for Settings.
+    /// Why connecting to the provider failed, for Settings.
     private(set) var connectionProblem: String?
     /// Something the person should know, shown above the bar until dismissed or the next action.
     var status: String?
@@ -80,8 +80,37 @@ final class AppModel {
         didSet { UserDefaults.standard.set(quickAnswerKey.rawValue, forKey: "quickAnswerShortcut") }
     }
 
-    var claudeModel = Claude.Model(rawValue: UserDefaults.standard.string(forKey: "model") ?? "") ?? .opus {
-        didSet { UserDefaults.standard.set(claudeModel.rawValue, forKey: "model") }
+    /// Who answers: Claude, ChatGPT or Gemini.
+    var provider = Provider(rawValue: UserDefaults.standard.string(forKey: "provider") ?? "") ?? .claude {
+        didSet {
+            guard provider != oldValue else { return }
+            UserDefaults.standard.set(provider.rawValue, forKey: "provider")
+            account = nil
+            installed = true
+            connectionProblem = nil
+            models = provider == .claude ? Claude.choices : []
+            modelID = UserDefaults.standard.string(forKey: provider.modelKey) ?? ""
+            Task { await refreshAccount() }
+        }
+    }
+
+    /// The models the provider offers. Claude's are fixed; ChatGPT's and Gemini's depend on the plan and come from
+    /// their tools once the account is checked.
+    private(set) var models: [ModelChoice] = []
+
+    /// The chosen model, an id from `models`. Empty until there is one.
+    var modelID = "" {
+        didSet { if !modelID.isEmpty { UserDefaults.standard.set(modelID, forKey: provider.modelKey) } }
+    }
+
+    /// The model asked; nil while the provider's list is unknown, so its tool picks.
+    private var chosenModel: ModelChoice? {
+        models.first { $0.id == modelID } ?? provider.defaultModel(in: models)
+    }
+
+    /// The thinking levels the chosen model offers; empty when its name includes one.
+    var efforts: [Claude.Effort] {
+        Claude.Effort.allCases.filter { chosenModel?.efforts.contains($0.rawValue) == true }
     }
 
     var effort = Claude.Effort(rawValue: UserDefaults.standard.string(forKey: "effort") ?? "") ?? .medium {
@@ -93,6 +122,8 @@ final class AppModel {
     @ObservationIgnored private var awake: NSObjectProtocol?
 
     init() {
+        models = provider == .claude ? Claude.choices : []
+        modelID = UserDefaults.standard.string(forKey: provider.modelKey) ?? ""
         let unreadable = library.load()
         if !unreadable.isEmpty {
             status = "Couldn't read these chats, so they are left as they are: \(unreadable.joined(separator: ", "))."
@@ -340,12 +371,12 @@ final class AppModel {
 
     @discardableResult
     private func respond(to question: String?, kind: ChatRecord.Turn.Kind? = nil, files: [URL]) async -> Bool {
-        guard claudeInstalled else {
-            status = Claude.notInstalled
+        guard installed else {
+            status = provider.notInstalled
             return false
         }
         guard account?.signedIn != false else {
-            status = "Claude isn't connected yet. Connect it in Settings (⌘,)."
+            status = "\(provider.name) isn't connected yet. Connect it in Settings (⌘,)."
             return false
         }
         // On the New Chat page, a quick answer without files has nothing to look at; the chat isn't made for it.
@@ -354,7 +385,7 @@ final class AppModel {
             return false
         }
         guard let chat = selection ?? makeChat() else { return false }
-        // Claude gets everything said up to now in the speech model's final words, never dictation's. Catching up
+        // The model gets everything said up to now in the speech model's final words, never dictation's. Catching up
         // waits for them, also for words only the live line showed yet. Should they not come in time, the speech
         // model's own guess at the newest words goes along, so the question isn't missed.
         var withGuess = false
@@ -387,13 +418,15 @@ final class AppModel {
         chat.answering = true
         chat.activity = nil
         status = nil
-        // The question and its files are kept even if Claude fails.
+        // The question and its files are kept even if the answer fails.
         save(chat)
         let urls = sent.map(chat.file)
-        let (model, effort) = (claudeModel, effort)
+        let (provider, model) = (provider, chosenModel)
+        // The chosen thinking level where the model offers it, else the model's own default.
+        let effort = model.map { $0.efforts.contains(effort.rawValue) ? effort.rawValue : $0.defaultEffort } ?? nil
         chat.task = Task {
             do {
-                for try await event in Claude.answer(request, files: urls, model: model, effort: effort) {
+                for try await event in await provider.answer(request, files: urls, model: model?.id, effort: effort) {
                     // A newer question in this chat took over, or the chat was deleted.
                     if Task.isCancelled { return }
                     switch event {
@@ -403,7 +436,7 @@ final class AppModel {
                     case .searching(let query):
                         // What came before the search was a preamble such as "Let me look that up."
                         chat.record.turns[turn].answer = ""
-                        chat.activity = "Searching the web for “\(query)” …"
+                        chat.activity = query.isEmpty ? "Searching the web …" : "Searching the web for “\(query)” …"
                     case .reading(let page):
                         chat.record.turns[turn].answer = ""
                         chat.activity = "Reading \(URL(string: page)?.host() ?? page) …"
@@ -424,30 +457,49 @@ final class AppModel {
         return true
     }
 
-    // MARK: Claude
+    // MARK: Account
 
-    func refreshClaude() async {
-        let account = await Claude.account()
-        claudeInstalled = account != nil
-        self.account = account
+    /// Checks whether the provider's tool is installed and signed in, and which models the plan offers.
+    func refreshAccount() async {
+        let provider = provider
+        async let account = provider.account()
+        async let models = provider.models()
+        let (found, offered) = await (account, models)
+        // Settings switched to another provider meanwhile.
+        guard provider == self.provider else { return }
+        installed = found != nil
+        self.account = found
+        if !offered.isEmpty { self.models = offered }
+        if !self.models.contains(where: { $0.id == modelID }), let fallback = provider.defaultModel(in: self.models) {
+            modelID = fallback.id
+        }
     }
 
-    /// Checks the sign-in of Claude Code and, if there is none, opens the browser to sign in with the subscription.
-    func connectClaude() async {
+    /// Checks the sign-in of the provider's tool and, if there is none, opens the browser to sign in with the subscription.
+    func connect() async {
         guard !connecting else { return }
         connecting = true
         connectionProblem = nil
         defer { connecting = false }
-        await refreshClaude()
-        guard claudeInstalled else { return connectionProblem = Claude.notInstalled }
+        let provider = provider
+        await refreshAccount()
+        if !installed {
+            let problem = await provider.install()
+            await refreshAccount()
+            guard provider == self.provider else { return }
+            guard installed else { return connectionProblem = problem ?? provider.notInstalled }
+        }
         guard account?.signedIn != true else { return }
-        let problem = await Claude.signIn()
-        await refreshClaude()
+        let problem = await provider.signIn()
+        await refreshAccount()
+        guard provider == self.provider else { return }
         if account?.signedIn == true {
             // The reason Quick Answer refused is gone now.
-            if status?.hasPrefix("Claude isn't connected") == true { status = nil }
+            if status == provider.notInstalled || status?.hasSuffix("isn't connected yet. Connect it in Settings (⌘,).") == true {
+                status = nil
+            }
         } else {
-            connectionProblem = problem ?? "Signing in didn't finish. Click Connect Claude to try again."
+            connectionProblem = problem ?? "Signing in didn't finish. Click Connect \(provider.name) to try again."
         }
     }
 }
