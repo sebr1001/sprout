@@ -379,11 +379,12 @@ private struct TurnList: View {
                 show(focused, animated: false)
             }
         }
-        // The newest answer grows as it comes in: keep it in the middle, or its start in view once it is long.
+        // The newest answer grows as it comes in: keep it in the middle until it is taller than the view, then leave
+        // it alone, so it can be read while it is written. Without animation the correction lands in the same frame
+        // as the growth; an animated one showed it pushed down first and pulled it back up, with every line.
         .onChange(of: frames[newest]?.height ?? 0) {
-            guard focused == newest, !scrolling, opened else { return }
-            let tall = (frames[newest]?.height ?? 0) > area.height
-            scroll(to: newest, anchor: tall ? .top : .center, animation: reduceMotion ? nil : .smooth(duration: 0.3))
+            guard focused == newest, !scrolling, opened, (frames[newest]?.height ?? 0) <= area.height else { return }
+            scroll(to: newest, anchor: .center, animation: nil)
         }
         // A resized window or a taller bar moves the middle: measure it again once the layout has settled.
         .onChange(of: area) {
